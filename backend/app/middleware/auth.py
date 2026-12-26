@@ -152,6 +152,9 @@ class RBACManager:
             "/api/sessions/start",
             "/api/sessions/stop",
             "/api/custom-prompt",
+            "/experiments",
+            "/experiments/*",
+            "/api/experiments",
             "/api/experiments/*",
         ],
         "admin": [
@@ -226,9 +229,20 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         self.require_auth = require_auth
         self.token_manager = TokenManager()
 
+    @classmethod
+    def _is_public_endpoint(cls, path: str) -> bool:
+        """Return True only if path matches an intentionally public endpoint."""
+        for ep in cls.PUBLIC_ENDPOINTS:
+            if ep == "/":
+                if path == "/":
+                    return True
+            elif path == ep or path.startswith(ep + "/"):
+                return True
+        return False
+
     async def dispatch(self, request: Request, call_next):
-        # Skip auth for public endpoints
-        if any(request.url.path.startswith(ep) for ep in self.PUBLIC_ENDPOINTS):
+        # Skip auth for public endpoints (exact match for "/"; segment-bounded for others)
+        if self._is_public_endpoint(request.url.path):
             return await call_next(request)
 
         # Skip auth if not required (development mode)

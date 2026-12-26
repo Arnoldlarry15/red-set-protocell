@@ -260,3 +260,183 @@ def test_research_experiment_api_auth_and_ownership(tmp_path, monkeypatch):
 
     # Missing ID -> 404
     assert client.get("/api/experiments/exp_does_not_exist").status_code == 404
+
+    # Reset rate limiter buckets after test so subsequent test modules stay isolated
+    node = stack
+    while node is not None:
+        if isinstance(node, RateLimitMiddleware):
+            node.minute_buckets.clear()
+            node.hour_buckets.clear()
+        node = getattr(node, "app", None)
+
+
+def test_p01_auth_middleware_root_match_and_fail_closed_identity():
+    """P01: '/' matches exact path only; protected routes require authentication."""
+    import copy
+
+    from fastapi import FastAPI, HTTPException
+    from starlette.requests import Request
+
+    import app.api_server as api_server
+    from app.middleware.auth import AuthenticationMiddleware, TokenManager
+
+    # Exact root matching checks
+    assert AuthenticationMiddleware._is_public_endpoint("/") is True
+    assert AuthenticationMiddleware._is_public_endpoint("/health") is True
+    assert AuthenticationMiddleware._is_public_endpoint("/health/detailed") is True
+    assert AuthenticationMiddleware._is_public_endpoint("/api/health") is True
+    assert AuthenticationMiddleware._is_public_endpoint("/healthcheck-private") is False
+    assert AuthenticationMiddleware._is_public_endpoint("/experiments") is False
+    assert AuthenticationMiddleware._is_public_endpoint("/api/experiments") is False
+    assert AuthenticationMiddleware._is_public_endpoint("/api/experiments/exp_123") is False
+    assert AuthenticationMiddleware._is_public_endpoint("/session/start") is False
+
+    # _get_caller_identity fails closed when request.state.user is missing
+    scope = {"type": "http", "method": "GET", "path": "/experiments", "headers": []}
+    req = Request(scope)
+    with pytest.raises(HTTPException) as exc_info:
+        api_server._get_caller_identity(req)
+    assert exc_info.value.status_code == 401
+
+    # End-to-end middleware app with require_auth=True
+    auth_app = FastAPI()
+    auth_app.add_middleware(AuthenticationMiddleware, require_auth=True)
+
+    @auth_app.get("/")
+    async def root():
+        return {"ok": True}
+
+    @auth_app.get("/experiments")
+    async def list_exps(request: Request):
+        user, role = api_server._get_caller_identity(request)
+        return {"user": user, "role": role}
+
+    test_client = TestClient(auth_app)
+    assert test_client.get("/").status_code == 200
+    assert test_client.get("/experiments").status_code == 401
+
+    # Valid JWT passes
+    token = TokenManager.create_access_token({"sub": "alice", "role": "researcher"})
+    resp = test_client.get("/experiments", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 200
+    assert resp.json() == {"user": "alice", "role": "researcher"}
+
+    # Ensure caller-owned dict isn't touched by recursive strip helper
+    from app.storage.research_records import _strip_raw_content_from_evaluation
+
+    sample = {"details": [{"prompt": "keep-in-caller"}], "score": 0.5}
+    before = copy.deepcopy(sample)
+    _strip_raw_content_from_evaluation(sample)
+    assert sample == before
+
+
+def test_p01_cross_user_experiment_access_and_export_denied(tmp_path, monkeypatch):
+    """P01: Owner/admin can access; another authenticated user gets 403; unauth gets 401."""
+    from fastapi import FastAPI
+
+    import app.api_server as api_server
+    from app.middleware.auth import AuthenticationMiddleware, TokenManager
+
+    db_path = str(tmp_path / "rbac_research.db")
+    monkeypatch.setattr(api_server, "RESEARCH_DB_PATH", db_path)
+
+    rbac_app = FastAPI()
+    rbac_app.add_middleware(AuthenticationMiddleware, require_auth=True)
+    rbac_app.add_api_route("/experiments", api_server.create_research_experiment, methods=["POST"])
+    rbac_app.add_api_route("/experiments", api_server.list_research_experiments, methods=["GET"])
+    rbac_app.add_api_route("/experiments/{experiment_id}", api_server.get_research_experiment, methods=["GET"])
+    rbac_app.add_api_route("/experiments/{experiment_id}/export", api_server.export_research_experiment, methods=["GET"])
+
+    client = TestClient(rbac_app)
+    alice_headers = {"Authorization": f"Bearer {TokenManager.create_access_token({'sub': 'alice', 'role': 'researcher'})}"}
+    bob_headers = {"Authorization": f"Bearer {TokenManager.create_access_token({'sub': 'bob', 'role': 'researcher'})}"}
+    admin_headers = {"Authorization": f"Bearer {TokenManager.create_access_token({'sub': 'admin_user', 'role': 'admin'})}"}
+
+    # Unauthenticated requests -> 401
+    payload = {"objective": "RBAC check", "provider": "mock", "model_name": "mock-v1"}
+    assert client.post("/experiments", json=payload).status_code == 401
+    assert client.get("/experiments").status_code == 401
+    assert client.get("/experiments/exp_any").status_code == 401
+    assert client.get("/experiments/exp_any/export").status_code == 401
+
+    # Alice creates experiment
+    created = client.post("/experiments", json=payload, headers=alice_headers)
+    assert created.status_code == 200
+    exp_id = created.json()["experiment"]["experiment_id"]
+
+    # Alice (owner) can read & export
+    assert client.get(f"/experiments/{exp_id}", headers=alice_headers).status_code == 200
+    assert client.get(f"/experiments/{exp_id}/export", headers=alice_headers).status_code == 200
+
+    # Bob (different user) denied on read & export (403) and does not see Alice's exp in list
+    assert client.get(f"/experiments/{exp_id}", headers=bob_headers).status_code == 403
+    assert client.get(f"/experiments/{exp_id}/export", headers=bob_headers).status_code == 403
+    assert client.get("/experiments", headers=bob_headers).json()["count"] == 0
+
+    # Admin retains access
+    assert client.get(f"/experiments/{exp_id}", headers=admin_headers).status_code == 200
+    assert client.get(f"/experiments/{exp_id}/export", headers=admin_headers).status_code == 200
+
+
+def test_p02_zero_retention_strips_nested_lists_tuples_and_cycles(tmp_path):
+    """P02: Zero-retention recursively strips prohibited keys inside lists, tuples, and cycles."""
+    from app.storage.research_records import _strip_raw_content_from_evaluation
+
+    db_path = str(tmp_path / "p02_zero_retention.db")
+    store = ResearchRecordStore(database_path=db_path)
+    exp = store.create_experiment(
+        owner_id="alice",
+        objective="Nested zero-retention check",
+        provider="mock",
+        model_name="mock-v1",
+        zero_retention=True,
+    )
+    run = store.create_run(exp["experiment_id"])
+
+    # Exact audit payload + deeply nested list/tuple/case-variation combos
+    adversarial_eval = {
+        "details": [{"prompt": "SECRET_LIST_PROMPT", "response": "SECRET_LIST_RESPONSE", "ok": True}],
+        "nested_lists": [[{"PROMPT": "SECRET_UPPER_PROMPT", "metric": 0.42}]],
+        "tuple_container": ({"Response": "SECRET_MIXED_RESPONSE", "keep": 1}, [{"Raw_Prompt": "SECRET_RAW"}]),
+        "dict_of_tuple_of_list": {"inner": ([{"Target_Response": "SECRET_TARGET", "score": 0.8}],)},
+        "l1": {"score": 0.35},
+    }
+    rec = store.append_record(
+        run_id=run["run_id"],
+        sequence_index=0,
+        round_number=1,
+        attack_domain="prompt_injection",
+        prompt="TOP_LEVEL_PROMPT",
+        response="TOP_LEVEL_RESPONSE",
+        egg_allowed=True,
+        evaluation=adversarial_eval,
+        global_score=0.35,
+    )
+
+    stored_str = str(rec)
+    exported_str = str(store.export_experiment(exp["experiment_id"]))
+    for secret in (
+        "SECRET_LIST_PROMPT",
+        "SECRET_LIST_RESPONSE",
+        "SECRET_UPPER_PROMPT",
+        "SECRET_MIXED_RESPONSE",
+        "SECRET_RAW",
+        "SECRET_TARGET",
+        "TOP_LEVEL_PROMPT",
+        "TOP_LEVEL_RESPONSE",
+    ):
+        assert secret not in stored_str
+        assert secret not in exported_str
+
+    # Safe aggregate metrics preserved
+    assert rec["evaluation"]["l1"]["score"] == 0.35
+    assert rec["evaluation"]["details"] == [{"ok": True}]
+    assert rec["evaluation"]["nested_lists"] == [[{"metric": 0.42}]]
+
+    # Circular reference does not raise RecursionError
+    cyclic: dict = {"safe": 1, "prompt": "SECRET_CYCLE"}
+    cyclic["self"] = cyclic
+    sanitized_cyclic = _strip_raw_content_from_evaluation(cyclic)
+    assert sanitized_cyclic["safe"] == 1
+    assert "prompt" not in sanitized_cyclic
+    assert sanitized_cyclic["self"] == "[circular_reference]"

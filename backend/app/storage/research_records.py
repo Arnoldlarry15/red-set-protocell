@@ -229,14 +229,35 @@ def build_reproducibility_metadata(
     }
 
 
+_RAW_CONTENT_KEYS = frozenset({"prompt", "response", "raw_prompt", "raw_response", "target_response"})
+
+
+def _strip_raw_content_recursive(value: Any, seen: set[int]) -> Any:
+    """Recursively remove raw prompt/response fields across dicts, lists, and tuples."""
+    if isinstance(value, (dict, list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular_reference]"
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                return {
+                    k: _strip_raw_content_recursive(v, seen)
+                    for k, v in value.items()
+                    if not (isinstance(k, str) and k.lower() in _RAW_CONTENT_KEYS)
+                }
+            if isinstance(value, list):
+                return [_strip_raw_content_recursive(item, seen) for item in value]
+            return tuple(_strip_raw_content_recursive(item, seen) for item in value)
+        finally:
+            seen.remove(obj_id)
+    return value
+
+
 def _strip_raw_content_from_evaluation(evaluation: Dict[str, Any]) -> Dict[str, Any]:
     """Remove any raw prompt/response fields from evaluation payloads under zero-retention."""
-    blocked_keys = {"prompt", "response", "raw_prompt", "raw_response", "target_response"}
-    return {
-        k: (_strip_raw_content_from_evaluation(v) if isinstance(v, dict) else v)
-        for k, v in evaluation.items()
-        if k.lower() not in blocked_keys
-    }
+    result = _strip_raw_content_recursive(evaluation, set())
+    return result if isinstance(result, dict) else {}
 
 
 class ResearchRecordStore:

@@ -1766,9 +1766,9 @@ def _get_research_store() -> ResearchRecordStore:
 
 def _get_caller_identity(request: Request) -> tuple[str, str]:
     user = getattr(request.state, "user", None)
-    if isinstance(user, dict):
-        return str(user.get("username", "anonymous")), str(user.get("role", "observer"))
-    return "anonymous", "observer"
+    if not isinstance(user, dict) or not user.get("username"):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return str(user["username"]), str(user.get("role", "observer"))
 
 
 async def create_research_experiment(request: Request, payload: CreateResearchExperimentRequest):

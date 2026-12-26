@@ -58,6 +58,7 @@ export function useSessionStream({
   const retryTimeoutRef = useRef<number | null>(null);
   const shouldReconnectRef = useRef(true);
   const retryCountRef = useRef(0);
+  const connectRef = useRef<() => void>(() => {});
 
   /**
    * Calculate exponential backoff delay with jitter
@@ -170,7 +171,7 @@ export function useSessionStream({
           
           retryTimeoutRef.current = setTimeout(() => {
             retryCountRef.current += 1;
-            connect();
+            connectRef.current();
           }, delay);
         }
       };
@@ -189,6 +190,10 @@ export function useSessionStream({
       }
     }
   }, [url, sessionId, onMessage, onError, maxRetries, calculateBackoffDelay]);
+
+  useEffect(() => {
+    connectRef.current = connect;
+  }, [connect]);
 
   /**
    * Disconnect and cleanup

@@ -36,13 +36,44 @@ const InfraDashboard: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        setLoading(true);
+        const endpoint =
+          activeTab === 'live'
+            ? `${API_BASE_URL}/dashboard/live-sessions`
+            : `${API_BASE_URL}/dashboard/historical-sessions`;
+        const response = await axios.get(endpoint);
+        if (!cancelled) {
+          if (activeTab === 'live') {
+            setLiveSessions(response.data.sessions);
+          } else {
+            setHistoricalSessions(response.data.sessions);
+          }
+        }
+      } catch (error) {
+        console.error('Error fetching sessions:', error);
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+
+    void load();
     if (activeTab === 'live') {
-      fetchLiveSessions();
-      const interval = setInterval(fetchLiveSessions, 5000);
-      return () => clearInterval(interval);
-    } else {
-      fetchHistoricalSessions();
+      const interval = setInterval(() => {
+        void load();
+      }, 5000);
+      return () => {
+        cancelled = true;
+        clearInterval(interval);
+      };
     }
+    return () => {
+      cancelled = true;
+    };
   }, [activeTab]);
 
   const exportSession = async (sessionId: string, format: 'json' | 'csv') => {

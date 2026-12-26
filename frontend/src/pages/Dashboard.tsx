@@ -382,7 +382,7 @@ const Dashboard: React.FC<DashboardProps> = ({ apiKey, backend }) => {
             <div className={`status-dot status-${sessionStats.status}`}></div>
             <span className="status-text">{sessionStats.status.toUpperCase()}</span>
           </div>
-          {wsConnectionRef.current?.isConnected && <span style={{ marginLeft: '8px', color: '#4ade80' }}>● WS Connected</span>}
+          {wsConnection.isConnected && <span style={{ marginLeft: '8px', color: '#4ade80' }}>● WS Connected</span>}
         </div>
 
         <div className="header-right">

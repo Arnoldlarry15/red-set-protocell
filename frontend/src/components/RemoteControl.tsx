@@ -41,10 +41,6 @@ const RemoteControl: React.FC<RemoteControlProps> = ({ apiKey, userRole }) => {
 
   const canStartRun = userRole === 'admin' || userRole === 'researcher';
 
-  useEffect(() => {
-    fetchConfigs();
-  }, []);
-
   const fetchConfigs = async () => {
     try {
       const response = await axios.get(`${API_BASE_URL}/remote/config/list`);
@@ -53,6 +49,24 @@ const RemoteControl: React.FC<RemoteControlProps> = ({ apiKey, userRole }) => {
       console.error('Error fetching configs:', error);
     }
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const response = await axios.get(`${API_BASE_URL}/remote/config/list`);
+        if (!cancelled) {
+          setConfigs(response.data.configs);
+        }
+      } catch (error) {
+        console.error('Error fetching configs:', error);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadConfig = async (configId: string) => {
     try {

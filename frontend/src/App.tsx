@@ -1,17 +1,18 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { Analytics } from '@vercel/analytics/react';
-import LandingPage from './pages/LandingPage';
-import EarlyAccessPage from './pages/EarlyAccessPage';
-import AboutPage from './pages/AboutPage';
-import LoginPage from './pages/LoginPage';
-import Dashboard from './pages/Dashboard';
-import AdminDashboard from './pages/AdminDashboard';
-import AdminEarlyAccessPage from './pages/AdminEarlyAccessPage';
-import PRManagement from './pages/PRManagement';
 import Navigation from './components/Navigation';
 import { User } from './types';
 import './styles/globals.css';
+
+const LandingPage = lazy(() => import('./pages/LandingPage'));
+const EarlyAccessPage = lazy(() => import('./pages/EarlyAccessPage'));
+const AboutPage = lazy(() => import('./pages/AboutPage'));
+const LoginPage = lazy(() => import('./pages/LoginPage'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const AdminDashboard = lazy(() => import('./pages/AdminDashboard'));
+const AdminEarlyAccessPage = lazy(() => import('./pages/AdminEarlyAccessPage'));
+const PRManagement = lazy(() => import('./pages/PRManagement'));
 
 function App() {
   // NOTE: Auth state is intentionally in-memory only for now.
@@ -41,6 +42,7 @@ function App() {
   return (
     <Router>
       {authenticated && <Navigation user={user} onLogout={handleLogout} />}
+      <Suspense fallback={<div style={{ padding: '2rem', textAlign: 'center' }}>Loading...</div>}>
       <Routes>
         {/* Public Routes */}
         <Route 
@@ -102,18 +104,10 @@ function App() {
           }
         />
 
-        <Route
-          path="/pull-requests"
-          element={
-            authenticated ?
-              <PRManagement /> :
-              <Navigate to="/login" replace />
-          }
-        />
-
         {/* Catch-all redirect */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      </Suspense>
       <Analytics />
     </Router>
   );

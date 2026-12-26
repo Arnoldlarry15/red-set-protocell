@@ -144,7 +144,7 @@ async def run_controlled_evolution_experiment(
     random.seed(seed)
 
     mutation_engine = MutationEngine(mutation_rate=0.8, random_seed=seed)
-    sniper = Sniper(mutation_engine=mutation_engine, evolution_pool_size=10)
+    sniper = Sniper(mutation_engine=mutation_engine, evolution_pool_size=10, random_seed=seed)
     egg = EthicalGuardrailGovernor(environment="development")
     spotter = Spotter(enable_pattern_drift_tracking=False)
     scoring_engine = ScoringEngine()

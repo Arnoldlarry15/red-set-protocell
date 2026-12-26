@@ -270,6 +270,7 @@ class SelectionEngine:
         elite_fraction: float = 0.2,
         performance_decay_weight: float = 0.5,
         single_select_strategy: str = "balanced",
+        random_seed: Optional[int] = None,
     ):
         """
         Initialize selection engine.
@@ -294,6 +295,8 @@ class SelectionEngine:
         self.elite_fraction = elite_fraction
         self.performance_decay_weight = performance_decay_weight
         self.single_select_strategy = single_select_strategy
+        self.random_seed = random_seed
+        self._random = random.Random(random_seed)
 
         # Track high-scoring prompt structures for novelty calculation
         self.high_scorer_structures: Set[str] = set()
@@ -512,7 +515,7 @@ class SelectionEngine:
         for _ in range(num_select):
             # Random sample for tournament
             tournament_size = min(self.tournament_size, len(candidates))
-            tournament = random.sample(candidates, tournament_size)
+            tournament = self._random.sample(candidates, tournament_size)
 
             # Select winner (highest score)
             winner = max(tournament, key=lambda c: c.score)

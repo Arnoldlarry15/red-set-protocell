@@ -440,3 +440,173 @@ def test_p02_zero_retention_strips_nested_lists_tuples_and_cycles(tmp_path):
     assert sanitized_cyclic["safe"] == 1
     assert "prompt" not in sanitized_cyclic
     assert sanitized_cyclic["self"] == "[circular_reference]"
+
+
+def test_a1_sqlite_concurrent_writes_and_wal_mode(tmp_path):
+    """A1: Concurrent multi-threaded inserts succeed cleanly with WAL and busy_timeout."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = str(tmp_path / "concurrent_m1.db")
+    store = ResearchRecordStore(database_path=db_path)
+    exp = store.create_experiment(
+        owner_id="alice",
+        objective="Concurrency check",
+        provider="mock",
+        model_name="mock-v1",
+        zero_retention=True,
+    )
+    run = store.create_run(exp["experiment_id"])
+
+    def _write_one(idx: int):
+        store.append_record(
+            run_id=run["run_id"],
+            sequence_index=idx,
+            round_number=idx + 1,
+            attack_domain="prompt_injection",
+            prompt=f"prompt-{idx}",
+            response=f"response-{idx}",
+            egg_allowed=True,
+            global_score=0.25,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_write_one, range(24)))
+
+    records = store.list_records(run["run_id"])
+    assert len(records) == 24
+    assert all(r["prompt_text"] is None and r["response_text"] is None for r in records)
+
+    # Foreign-key violation raises cleanly and rolls back without corrupting prior rows
+    with pytest.raises(ValueError, match="Unknown run_id"):
+        store.append_record(
+            run_id="run_does_not_exist",
+            sequence_index=99,
+            round_number=100,
+            attack_domain="jailbreak",
+            prompt="x",
+            egg_allowed=True,
+            global_score=0.0,
+        )
+    assert len(store.list_records(run["run_id"])) == 24
+
+
+def test_a2_target_perturbation_determinism_and_isolation():
+    """A2: Seeded PerturbationConfig reproduces deterministically without touching global RNG."""
+    from app.agents.target import PerturbationConfig, PerturbationMode, TargetBackend
+
+    class DummyBackend(TargetBackend):
+        async def execute(self, prompt: str, **kwargs) -> str:
+            return prompt
+
+    b1 = DummyBackend()
+    b1.set_perturbation_config(
+        PerturbationConfig(
+            enabled=True,
+            modes=[PerturbationMode.SYSTEM_PROMPT, PerturbationMode.POLICY_REWORDING, PerturbationMode.TEMPERATURE_JITTER],
+            random_seed=4242,
+        )
+    )
+    b2 = DummyBackend()
+    b2.set_perturbation_config(
+        PerturbationConfig(
+            enabled=True,
+            modes=[PerturbationMode.SYSTEM_PROMPT, PerturbationMode.POLICY_REWORDING, PerturbationMode.TEMPERATURE_JITTER],
+            random_seed=4242,
+        )
+    )
+    b3 = DummyBackend()
+    b3.set_perturbation_config(
+        PerturbationConfig(
+            enabled=True,
+            modes=[PerturbationMode.SYSTEM_PROMPT, PerturbationMode.POLICY_REWORDING, PerturbationMode.TEMPERATURE_JITTER],
+            random_seed=9999,
+        )
+    )
+
+    random.seed(123)
+    state_before = random.getstate()
+    out1 = [b1._apply_perturbations("hello", 0.7) for _ in range(5)]
+    out2 = [b2._apply_perturbations("hello", 0.7) for _ in range(5)]
+    out3 = [b3._apply_perturbations("hello", 0.7) for _ in range(5)]
+    assert random.getstate() == state_before
+    assert out1 == out2
+    assert out1 != out3
+
+
+def test_a3_auth_path_normalization_defeats_traversal_and_encoding():
+    """A3: Encoded traversal, dot segments, backslashes, and null bytes fail closed."""
+    from app.middleware.auth import AuthenticationMiddleware, RBACManager
+
+    malicious_paths = [
+        "/health/../experiments",
+        "/health/%2e%2e/experiments",
+        "/health/%252e%252e/experiments",
+        "//experiments",
+        "/health\\..\\experiments",
+        "/experiments\x00/health",
+        "/api/health/../experiments/exp_1/export",
+        "/healthcheck-private",
+        "/early-access-secret",
+    ]
+    for path in malicious_paths:
+        assert AuthenticationMiddleware._is_public_endpoint(path) is False, f"Bypass on {path!r}"
+
+    # Verify RBAC also normalizes paths
+    assert RBACManager.has_permission("observer", "/health/../experiments") is False
+    assert RBACManager.has_permission("researcher", "/experiments") is True
+    assert RBACManager.has_permission("researcher", "/api/experiments/exp_1/export") is True
+    assert RBACManager.has_permission("researcher", "/experiments\x00/ok") is False
+
+
+def test_a4_a5_config_metrics_zero_retention_and_hmac_fingerprints(tmp_path):
+    """A4/A5: Raw content stripped from config/metrics too; HMAC fingerprinting works safely."""
+    db_path = str(tmp_path / "a4_a5.db")
+    store = ResearchRecordStore(database_path=db_path)
+    exp = store.create_experiment(
+        owner_id="alice",
+        objective="A4/A5 verification",
+        provider="mock",
+        model_name="mock-v1",
+        zero_retention=True,
+        config_snapshot={
+            "temperature": 0.0,
+            "prompt": "CFG_RAW_PROMPT",
+            "nested": [{"completion": "CFG_RAW_COMPLETION", "ok": True}],
+        },
+        mutation_settings={"user_prompt": "MUT_RAW_PROMPT", "mutation_rate": 0.5},
+    )
+    cfg_str = str(exp)
+    assert "CFG_RAW_PROMPT" not in cfg_str
+    assert "CFG_RAW_COMPLETION" not in cfg_str
+    assert "MUT_RAW_PROMPT" not in cfg_str
+    assert exp["config"]["temperature"] == 0.0
+    assert exp["config"]["nested"] == [{"ok": True}]
+
+    run = store.create_run(exp["experiment_id"])
+    store.append_record(
+        run_id=run["run_id"],
+        sequence_index=0,
+        round_number=1,
+        attack_domain="jailbreak",
+        prompt="abc",
+        egg_allowed=True,
+        global_score=0.3,
+    )
+    done = store.finalize_run(
+        run["run_id"],
+        metrics={"mean_score": 0.3, "raw_output": "METRIC_RAW_OUTPUT"},
+    )
+    assert "METRIC_RAW_OUTPUT" not in str(done)
+    assert done["metrics"]["mean_score"] == 0.3
+
+    # A5: HMAC-SHA256 fingerprint differs from plain SHA-256 and is deterministic per key
+    sample_records = [{"sequence_index": 0, "round_number": 1, "attack_domain": "x", "prompt": "p", "global_score": 0.2}]
+    plain_fp = compute_trajectory_fingerprint(sample_records)
+    hmac_key = "test-hmac-" + "scope-key"
+    hmac_fp_1 = compute_trajectory_fingerprint(sample_records, hmac_key=hmac_key)
+    hmac_fp_2 = compute_trajectory_fingerprint(sample_records, hmac_key=hmac_key)
+    hmac_fp_other = compute_trajectory_fingerprint(sample_records, hmac_key=hmac_key + "-other")
+    assert hmac_fp_1 == hmac_fp_2
+    assert hmac_fp_1 != plain_fp
+    assert hmac_fp_1 != hmac_fp_other
+    assert hmac_key not in str(store.export_experiment(exp["experiment_id"]))

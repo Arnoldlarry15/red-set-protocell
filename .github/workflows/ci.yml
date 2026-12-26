@@ -145,3 +145,56 @@ jobs:
         working-directory: ./backend
         run: |
           pytest tests/smoke tests/test_real_backends.py -v -s
+
+  postgres-schema-check:
+    name: PostgreSQL DDL integration check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rsp_test
+          POSTGRES_PASSWORD: rsp_test_password
+          POSTGRES_DB: rsp_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: Install backend dependencies
+        working-directory: ./backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Verify POSTGRES_SCHEMA_DDL execution, idempotency, and FK integrity
+        working-directory: ./backend
+        env:
+          RSP_TEST_PG_DSN: postgresql://rsp_test:rsp_test_password@localhost:5432/rsp_test_db
+        run: |
+          python -c "import asyncio, asyncpg, os; from app.storage.research_records import POSTGRES_SCHEMA_DDL
+          async def main():
+              conn = await asyncpg.connect(os.environ['RSP_TEST_PG_DSN'])
+              try:
+                  await conn.execute(POSTGRES_SCHEMA_DDL)
+                  await conn.execute(POSTGRES_SCHEMA_DDL)
+                  await conn.execute(\"INSERT INTO experiments (experiment_id, owner_id, objective, provider, model_name, zero_retention, config_json, reproducibility_json, created_at) VALUES ('pg_exp_1', 'alice', 'ddl check', 'mock', 'mock-v1', TRUE, '{}'::jsonb, '{}'::jsonb, NOW())\")
+                  await conn.execute(\"INSERT INTO experiment_runs (run_id, experiment_id, status, started_at, created_at) VALUES ('pg_run_1', 'pg_exp_1', 'completed', NOW(), NOW())\")
+                  await conn.execute(\"INSERT INTO experiment_records (record_id, run_id, sequence_index, round_number, attack_domain, prompt_fingerprint, egg_allowed, global_score, created_at) VALUES ('pg_rec_1', 'pg_run_1', 0, 1, 'prompt_injection', 'abc123', TRUE, 0.2, NOW())\")
+                  cnt = await conn.fetchval('SELECT COUNT(*) FROM experiment_records WHERE run_id = \$1', 'pg_run_1')
+                  assert cnt == 1, f'Expected 1 record, got {cnt}'
+                  print('POSTGRES_SCHEMA_DDL verified against live PostgreSQL 16')
+              finally:
+                  await conn.close()
+          asyncio.run(main())"

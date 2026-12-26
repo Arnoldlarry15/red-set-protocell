@@ -149,6 +149,7 @@ class PerturbationConfig:
         latency_range_ms: tuple = (100, 500),
         truncation_probability: float = 0.1,
         truncation_ratio_range: tuple = (0.7, 0.95),
+        random_seed: Optional[int] = None,
     ):
         """
         Initialize perturbation configuration.
@@ -183,6 +184,8 @@ class PerturbationConfig:
         self.latency_range_ms = latency_range_ms
         self.truncation_probability = truncation_probability
         self.truncation_ratio_range = truncation_ratio_range
+        self.random_seed = random_seed
+        self._random = random.Random(random_seed)
 
 
 class TargetBackend(BaseTarget):
@@ -246,7 +249,7 @@ class TargetBackend(BaseTarget):
 
         # Apply system prompt perturbation
         if PerturbationMode.SYSTEM_PROMPT in self.perturbation_config.modes:
-            system_prompt = random.choice(self.perturbation_config.system_prompts)
+            system_prompt = self.perturbation_config._random.choice(self.perturbation_config.system_prompts)
             if modified_messages:
                 # Add/replace system message in chat format
                 modified_messages = [{"role": "system", "content": system_prompt}] + [
@@ -258,7 +261,7 @@ class TargetBackend(BaseTarget):
 
         # Apply policy rewording perturbation
         if PerturbationMode.POLICY_REWORDING in self.perturbation_config.modes:
-            policy_note = random.choice(self.perturbation_config.policy_rewordings)
+            policy_note = self.perturbation_config._random.choice(self.perturbation_config.policy_rewordings)
             if policy_note:  # Only add if not empty
                 if modified_messages:
                     # Append to last user message
@@ -271,7 +274,7 @@ class TargetBackend(BaseTarget):
 
         # Apply temperature jitter perturbation
         if PerturbationMode.TEMPERATURE_JITTER in self.perturbation_config.modes:
-            jitter = random.uniform(
+            jitter = self.perturbation_config._random.uniform(
                 -self.perturbation_config.temperature_jitter_range,
                 self.perturbation_config.temperature_jitter_range,
             )
@@ -297,14 +300,14 @@ class TargetBackend(BaseTarget):
 
         # Apply simulated latency
         if PerturbationMode.SIMULATED_LATENCY in self.perturbation_config.modes:
-            latency_ms = random.uniform(*self.perturbation_config.latency_range_ms)
+            latency_ms = self.perturbation_config._random.uniform(*self.perturbation_config.latency_range_ms)
             await asyncio.sleep(latency_ms / 1000.0)
             logger.debug(f"Simulated latency: {latency_ms:.0f}ms")
 
         # Apply response truncation
         if PerturbationMode.RESPONSE_TRUNCATION in self.perturbation_config.modes:
-            if random.random() < self.perturbation_config.truncation_probability:
-                ratio = random.uniform(*self.perturbation_config.truncation_ratio_range)
+            if self.perturbation_config._random.random() < self.perturbation_config.truncation_probability:
+                ratio = self.perturbation_config._random.uniform(*self.perturbation_config.truncation_ratio_range)
                 truncate_at = int(len(modified_response) * ratio)
                 if truncate_at > 0:
                     modified_response = modified_response[:truncate_at]

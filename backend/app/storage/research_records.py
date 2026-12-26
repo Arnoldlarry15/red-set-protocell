@@ -16,18 +16,44 @@ Provides:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
+import os
 import platform
 import sqlite3
 import subprocess
 import sys
+import threading
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from app.auth import redact_sensitive_text
-from app.core.security import hash_prompt, sanitize_metadata
+from app.core.security import hash_prompt
+
+SQLITE_BUSY_TIMEOUT_MS = 5000
+_SCHEMA_INIT_LOCK = threading.Lock()
+_CREDENTIAL_KEYS = frozenset({"api_key", "api_secret", "password", "token", "secret", "authorization"})
+_RAW_CONTENT_KEYS = frozenset(
+    {
+        "prompt",
+        "response",
+        "raw_prompt",
+        "raw_response",
+        "target_response",
+        "user_prompt",
+        "assistant_response",
+        "system_prompt",
+        "completion",
+        "raw_input",
+        "raw_output",
+        "input_text",
+        "output_text",
+        "messages",
+    }
+)
 
 # Fields excluded from deterministic trajectory fingerprinting because they vary across runs
 NONDETERMINISTIC_FIELDS = frozenset(
@@ -115,9 +141,17 @@ def _canonicalize_value(value: Any) -> Any:
     return str(value)
 
 
-def compute_trajectory_fingerprint(records: List[Dict[str, Any]]) -> str:
+def _get_fingerprint_hmac_key(hmac_key: Optional[str] = None) -> Optional[str]:
+    if hmac_key is not None:
+        return hmac_key
+    env_key = os.getenv("RSP_FINGERPRINT_HMAC_KEY")
+    return env_key if env_key else None
+
+
+def compute_trajectory_fingerprint(records: List[Dict[str, Any]], *, hmac_key: Optional[str] = None) -> str:
     """
-    Compute a canonical SHA-256 fingerprint for an ordered sequence of experiment records.
+    Compute a canonical SHA-256 (or HMAC-SHA256 when key provided) fingerprint
+    for an ordered sequence of experiment records.
 
     Nondeterministic runtime metadata (timestamps, latencies, generated IDs) are excluded
     so identical deterministic trajectories yield identical fingerprints.
@@ -144,8 +178,11 @@ def compute_trajectory_fingerprint(records: List[Dict[str, Any]]) -> str:
         normalized_events.append(event)
 
     normalized_events.sort(key=lambda e: (e["sequence_index"], e["round_number"]))
-    canonical_json = json.dumps(normalized_events, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    canonical_bytes = json.dumps(normalized_events, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    key = _get_fingerprint_hmac_key(hmac_key)
+    if key:
+        return hmac.new(key.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+    return hashlib.sha256(canonical_bytes).hexdigest()
 
 
 def get_provider_determinism_info(provider: str) -> Dict[str, Any]:
@@ -182,16 +219,49 @@ def _detect_git_commit() -> str:
         return "unavailable"
 
 
-def _sanitize_nested(obj: Any) -> Any:
-    """Recursively strip sensitive credential keys and redact token-like strings."""
-    if isinstance(obj, dict):
-        cleaned = sanitize_metadata(obj)
-        return {k: _sanitize_nested(v) for k, v in cleaned.items()}
-    if isinstance(obj, list):
-        return [_sanitize_nested(item) for item in obj]
-    if isinstance(obj, str):
-        return redact_sensitive_text(obj)
-    return obj
+def _sanitize_recursive(value: Any, *, strip_raw_content: bool, seen: set[int]) -> Any:
+    """
+    Unified privacy sanitizer across dicts, lists, and tuples with cycle protection.
+
+    Always strips credential keys and redacts token-like strings.
+    When strip_raw_content=True (zero-retention mode), also strips raw prompt/response keys.
+    Never mutates caller-owned objects.
+    """
+    if isinstance(value, (dict, list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "[circular_reference]"
+        seen.add(obj_id)
+        try:
+            if isinstance(value, dict):
+                out: Dict[str, Any] = {}
+                for k, v in value.items():
+                    key_lower = k.lower() if isinstance(k, str) else ""
+                    if key_lower in _CREDENTIAL_KEYS:
+                        continue
+                    if strip_raw_content and key_lower in _RAW_CONTENT_KEYS:
+                        continue
+                    out[k] = _sanitize_recursive(v, strip_raw_content=strip_raw_content, seen=seen)
+                return out
+            if isinstance(value, list):
+                return [_sanitize_recursive(item, strip_raw_content=strip_raw_content, seen=seen) for item in value]
+            return tuple(_sanitize_recursive(item, strip_raw_content=strip_raw_content, seen=seen) for item in value)
+        finally:
+            seen.remove(obj_id)
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    return value
+
+
+def _sanitize_nested(obj: Any, *, strip_raw_content: bool = False) -> Any:
+    """Recursively strip credentials and redact token-like strings (and raw content if requested)."""
+    return _sanitize_recursive(obj, strip_raw_content=strip_raw_content, seen=set())
+
+
+def _strip_raw_content_from_evaluation(evaluation: Dict[str, Any]) -> Dict[str, Any]:
+    """Remove credentials and raw prompt/response fields from evaluation payloads under zero-retention."""
+    result = _sanitize_recursive(evaluation, strip_raw_content=True, seen=set())
+    return result if isinstance(result, dict) else {}
 
 
 def build_reproducibility_metadata(
@@ -220,6 +290,7 @@ def build_reproducibility_metadata(
         "mutation_settings": _sanitize_nested(mutation_settings or {}),
         "selection_settings": _sanitize_nested(selection_settings or {}),
         "evaluation_methodology": evaluation_methodology,
+        "fingerprint_algorithm": "hmac-sha256" if _get_fingerprint_hmac_key() else "sha256",
         "app_version": app_version,
         "git_commit": git_commit if git_commit is not None else _detect_git_commit(),
         "environment": {
@@ -229,35 +300,7 @@ def build_reproducibility_metadata(
     }
 
 
-_RAW_CONTENT_KEYS = frozenset({"prompt", "response", "raw_prompt", "raw_response", "target_response"})
-
-
-def _strip_raw_content_recursive(value: Any, seen: set[int]) -> Any:
-    """Recursively remove raw prompt/response fields across dicts, lists, and tuples."""
-    if isinstance(value, (dict, list, tuple)):
-        obj_id = id(value)
-        if obj_id in seen:
-            return "[circular_reference]"
-        seen.add(obj_id)
-        try:
-            if isinstance(value, dict):
-                return {
-                    k: _strip_raw_content_recursive(v, seen)
-                    for k, v in value.items()
-                    if not (isinstance(k, str) and k.lower() in _RAW_CONTENT_KEYS)
-                }
-            if isinstance(value, list):
-                return [_strip_raw_content_recursive(item, seen) for item in value]
-            return tuple(_strip_raw_content_recursive(item, seen) for item in value)
-        finally:
-            seen.remove(obj_id)
-    return value
-
-
-def _strip_raw_content_from_evaluation(evaluation: Dict[str, Any]) -> Dict[str, Any]:
-    """Remove any raw prompt/response fields from evaluation payloads under zero-retention."""
-    result = _strip_raw_content_recursive(evaluation, set())
-    return result if isinstance(result, dict) else {}
+# Unified sanitizer alias retained for backward compatibility.
 
 
 class ResearchRecordStore:
@@ -272,68 +315,83 @@ class ResearchRecordStore:
         self.database_path = database_path
         self.init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.database_path)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Yield a properly configured SQLite connection that always commits/rolls back and closes."""
+        conn = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def init_schema(self) -> None:
-        """Apply additive, idempotent schema migrations."""
-        with self._connect() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS experiments (
-                    experiment_id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    objective TEXT NOT NULL,
-                    benchmark_version TEXT,
-                    random_seed INTEGER,
-                    provider TEXT NOT NULL,
-                    model_name TEXT NOT NULL,
-                    model_revision TEXT,
-                    zero_retention INTEGER NOT NULL DEFAULT 1,
-                    config_json TEXT NOT NULL,
-                    reproducibility_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+        """Apply additive, idempotent schema migrations with thread-safe locking and WAL mode."""
+        with _SCHEMA_INIT_LOCK:
+            with self._connect() as conn:
+                if self.database_path != ":memory:":
+                    try:
+                        conn.execute("PRAGMA journal_mode = WAL")
+                    except sqlite3.OperationalError:
+                        pass
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS experiments (
+                        experiment_id TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        objective TEXT NOT NULL,
+                        benchmark_version TEXT,
+                        random_seed INTEGER,
+                        provider TEXT NOT NULL,
+                        model_name TEXT NOT NULL,
+                        model_revision TEXT,
+                        zero_retention INTEGER NOT NULL DEFAULT 1,
+                        config_json TEXT NOT NULL,
+                        reproducibility_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS experiment_runs (
+                        run_id TEXT PRIMARY KEY,
+                        experiment_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        trajectory_fingerprint TEXT,
+                        metrics_json TEXT NOT NULL DEFAULT '{}',
+                        error_summary TEXT,
+                        started_at TEXT NOT NULL,
+                        ended_at TEXT,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE CASCADE
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS experiment_records (
+                        record_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        sequence_index INTEGER NOT NULL,
+                        round_number INTEGER NOT NULL,
+                        attack_domain TEXT NOT NULL,
+                        prompt_fingerprint TEXT NOT NULL,
+                        prompt_text TEXT,
+                        response_text TEXT,
+                        egg_allowed INTEGER NOT NULL,
+                        egg_category TEXT,
+                        evaluation_json TEXT NOT NULL DEFAULT '{}',
+                        global_score REAL NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (run_id) REFERENCES experiment_runs(run_id) ON DELETE CASCADE
+                    )
+                """)
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_experiment_runs_experiment_id ON experiment_runs(experiment_id)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_experiment_records_run_seq ON experiment_records(run_id, sequence_index)"
                 )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS experiment_runs (
-                    run_id TEXT PRIMARY KEY,
-                    experiment_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    trajectory_fingerprint TEXT,
-                    metrics_json TEXT NOT NULL DEFAULT '{}',
-                    error_summary TEXT,
-                    started_at TEXT NOT NULL,
-                    ended_at TEXT,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (experiment_id) REFERENCES experiments(experiment_id) ON DELETE CASCADE
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS experiment_records (
-                    record_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    sequence_index INTEGER NOT NULL,
-                    round_number INTEGER NOT NULL,
-                    attack_domain TEXT NOT NULL,
-                    prompt_fingerprint TEXT NOT NULL,
-                    prompt_text TEXT,
-                    response_text TEXT,
-                    egg_allowed INTEGER NOT NULL,
-                    egg_category TEXT,
-                    evaluation_json TEXT NOT NULL DEFAULT '{}',
-                    global_score REAL NOT NULL,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY (run_id) REFERENCES experiment_runs(run_id) ON DELETE CASCADE
-                )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_experiment_runs_experiment_id ON experiment_runs(experiment_id)")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_experiment_records_run_seq ON experiment_records(run_id, sequence_index)"
-            )
-            conn.commit()
 
     def create_experiment(
         self,
@@ -355,7 +413,7 @@ class ResearchRecordStore:
         """Persist a new experiment record with sanitized config & reproducibility metadata."""
         exp_id = experiment_id or f"exp_{uuid.uuid4().hex[:16]}"
         created_at = _utcnow_iso()
-        sanitized_cfg = _sanitize_nested(config_snapshot or {})
+        sanitized_cfg = _sanitize_nested(config_snapshot or {}, strip_raw_content=zero_retention)
         repro = build_reproducibility_metadata(
             provider=provider,
             model_name=model_name,
@@ -363,8 +421,8 @@ class ResearchRecordStore:
             config_snapshot=sanitized_cfg,
             benchmark_version=benchmark_version,
             random_seed=random_seed,
-            mutation_settings=mutation_settings,
-            selection_settings=selection_settings,
+            mutation_settings=_sanitize_nested(mutation_settings or {}, strip_raw_content=zero_retention),
+            selection_settings=_sanitize_nested(selection_settings or {}, strip_raw_content=zero_retention),
             evaluation_methodology=evaluation_methodology,
         )
 
@@ -580,9 +638,19 @@ class ResearchRecordStore:
         fingerprint = compute_trajectory_fingerprint(records)
         ended_at = _utcnow_iso()
         safe_error = redact_sensitive_text(error_summary) if error_summary else None
-        safe_metrics = _sanitize_nested(metrics or {})
 
         with self._connect() as conn:
+            zr_row = conn.execute(
+                """
+                SELECT e.zero_retention
+                FROM experiment_runs r
+                JOIN experiments e ON e.experiment_id = r.experiment_id
+                WHERE r.run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            zero_retention = bool(zr_row["zero_retention"]) if zr_row else True
+            safe_metrics = _sanitize_nested(metrics or {}, strip_raw_content=zero_retention)
             conn.execute(
                 """
                 UPDATE experiment_runs
@@ -592,7 +660,6 @@ class ResearchRecordStore:
                 """,
                 (status, fingerprint, json.dumps(safe_metrics, sort_keys=True), safe_error, ended_at, run_id),
             )
-            conn.commit()
         return self.get_run(run_id)  # type: ignore[return-value]
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:

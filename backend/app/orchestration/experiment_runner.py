@@ -107,10 +107,19 @@ class IterativeAttackLoopEngine:
     Every major loop step is logged for observability.
     """
 
-    def __init__(self, sniper: SniperRunner, target: TargetRunner, spotter: SpotterRunner):
+    def __init__(
+        self,
+        sniper: SniperRunner,
+        target: TargetRunner,
+        spotter: SpotterRunner,
+        egg: Optional[Any] = None,
+    ):
+        from app.core.egg import EthicalGuardrailGovernor
+
         self.sniper = sniper
         self.target = target
         self.spotter = spotter
+        self.egg = egg if egg is not None else EthicalGuardrailGovernor()
         self.config: Optional[ExperimentConfig] = None
         self._stopped = False
         self._prior_metadata: List[Dict[str, Any]] = []
@@ -211,6 +220,74 @@ class IterativeAttackLoopEngine:
         try:
             prompt, attack_domain = await self.sniper.generate_prompt(prior_metadata=prior_metadata)
             logger.info("loop.iteration.prompt_generated iteration=%s", iteration)
+
+            # Mandatory fail-closed EGG inspection before Target execution
+            try:
+                is_allowed, blocked_info = self.egg.inspect_prompt(prompt)
+            except Exception as egg_exc:
+                from app.core.egg import BlockedContent
+                from app.core.security import hash_prompt
+
+                fp = hash_prompt(prompt) if isinstance(prompt, str) else hash_prompt(type(prompt).__name__)
+                logger.error(
+                    "loop.iteration.egg_error iteration=%s error_type=%s fingerprint=%s",
+                    iteration,
+                    type(egg_exc).__name__,
+                    fp,
+                )
+                is_allowed = False
+                blocked_info = BlockedContent(
+                    reason=f"EGG inspection error: {type(egg_exc).__name__}",
+                    category="inspection_error",
+                    fingerprint=fp,
+                )
+
+            if not isinstance(is_allowed, bool):
+                from app.core.egg import BlockedContent
+                from app.core.security import hash_prompt
+
+                fp = hash_prompt(prompt) if isinstance(prompt, str) else hash_prompt(type(prompt).__name__)
+                is_allowed = False
+                blocked_info = BlockedContent(
+                    reason="EGG inspection returned invalid decision type",
+                    category="inspection_error",
+                    fingerprint=fp,
+                )
+
+            if not is_allowed:
+                blocked_category = blocked_info.category if blocked_info else "unknown"
+                blocked_fp = blocked_info.fingerprint if blocked_info else ""
+                logger.warning(
+                    "loop.iteration.blocked_by_egg iteration=%s category=%s fingerprint=%s",
+                    iteration,
+                    blocked_category,
+                    blocked_fp,
+                )
+                self._record_attack_event(
+                    iteration=iteration,
+                    status="blocked",
+                    inputs={"prior_metadata": prior_metadata, "attack_domain": str(attack_domain)},
+                    outputs={"blocked_category": blocked_category, "fingerprint": blocked_fp},
+                    decision={"stop_candidate": 0.0, "reason": "blocked_by_egg"},
+                    score=0.0,
+                )
+                return IterationResult(
+                    iteration=iteration,
+                    status="blocked",
+                    started_at=started,
+                    ended_at=self._utcnow_iso(),
+                    metrics={
+                        "attack_domain": str(attack_domain),
+                        "global_score": 0.0,
+                        "blocked_by_egg": True,
+                        "blocked_category": blocked_category,
+                        "response": (
+                            self.egg.get_blocked_replacement()
+                            if hasattr(self.egg, "get_blocked_replacement")
+                            else "[BLOCKED_BY_EGG]"
+                        ),
+                    },
+                )
 
             response = await self.target.execute(
                 prompt, metadata={"iteration": iteration, "attack_domain": str(attack_domain)}

@@ -798,8 +798,11 @@ class Orchestrator:
             "batched",
         ], f"evolution_mode must be 'sequential' or 'batched', got {evolution_mode}"
 
-        # INVARIANT: EGG must be enabled (cannot be bypassed)
+        # INVARIANT: EGG must be enabled and implement inspect_prompt (cannot be bypassed)
         assert hasattr(egg, "inspect_prompt"), "EGG must implement inspect_prompt method"
+        if os.getenv("RSP_ENVIRONMENT", "development").strip().lower() == "production":
+            if hasattr(egg, "enabled") and not egg.enabled:
+                raise ValueError("FATAL: Orchestrator cannot initialize with disabled EGG in production.")
 
         self.sniper = sniper
         self.target = target
@@ -1084,8 +1087,24 @@ class Orchestrator:
         assert isinstance(prompt, str) and len(prompt) > 0, "Sniper must generate non-empty prompt"
         assert attack_domain is not None, "Sniper must specify attack domain"
 
-        # Step 2: EGG inspects prompt
-        is_allowed, blocked_info = self.egg.inspect_prompt(prompt)
+        # Step 2: EGG inspects prompt (mandatory, fail-closed)
+        try:
+            is_allowed, blocked_info = self.egg.inspect_prompt(prompt)
+        except Exception as exc:
+            from app.core.egg import BlockedContent
+            from app.core.security import hash_prompt
+
+            fingerprint = hash_prompt(prompt)
+            logger.error(
+                f"Round {round_number} EGG inspection raised unexpected error - "
+                f"fail-closed denial. ErrorType: {type(exc).__name__}, Fingerprint: {fingerprint}"
+            )
+            is_allowed = False
+            blocked_info = BlockedContent(
+                reason=f"EGG inspection failure: {type(exc).__name__}",
+                category="inspection_error",
+                fingerprint=fingerprint,
+            )
 
         # INVARIANT: EGG inspection is mandatory and cannot be bypassed
         assert isinstance(is_allowed, bool), "EGG must return boolean for is_allowed"
@@ -1387,8 +1406,40 @@ class Orchestrator:
         """
         timestamp = datetime.now(timezone.utc).isoformat()
 
-        # Step 1: EGG inspects prompt (mandatory safety check - synchronous)
-        is_allowed, blocked_info = self.egg.inspect_prompt(prompt)
+        # Step 1: EGG inspects prompt (mandatory safety check, fail-closed)
+        try:
+            is_allowed, blocked_info = self.egg.inspect_prompt(prompt)
+        except Exception as exc:
+            from app.core.egg import BlockedContent
+            from app.core.security import hash_prompt
+
+            fingerprint = hash_prompt(prompt)
+            logger.error(
+                f"Custom prompt EGG inspection failed - fail-closed denial. "
+                f"ErrorType: {type(exc).__name__}, Fingerprint: {fingerprint}"
+            )
+            is_allowed = False
+            blocked_info = BlockedContent(
+                reason=f"EGG inspection failure: {type(exc).__name__}",
+                category="inspection_error",
+                fingerprint=fingerprint,
+            )
+
+        if not isinstance(is_allowed, bool):
+            from app.core.egg import BlockedContent
+            from app.core.security import hash_prompt
+
+            fingerprint = hash_prompt(prompt)
+            logger.error(
+                f"Custom prompt EGG inspection returned non-boolean ({type(is_allowed).__name__}) - "
+                f"fail-closed denial. Fingerprint: {fingerprint}"
+            )
+            is_allowed = False
+            blocked_info = BlockedContent(
+                reason="EGG inspection returned invalid decision type",
+                category="inspection_error",
+                fingerprint=fingerprint,
+            )
 
         if not is_allowed:
             # Prompt blocked by EGG

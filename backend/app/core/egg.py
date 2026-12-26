@@ -27,11 +27,17 @@ Why EGG is Defensible:
    - Fingerprint (SHA-256 hash) logged for audit trail
    - NO raw content ever logged (privacy-preserving)
 
-4. Fail-Closed Design:
-   - If EGG is disabled, system behavior is explicit (documented warning)
-   - Pattern matching errors default to ALLOW (with error log)
-   - Malformed regex detected at initialization, logged and skipped (fail-open)
-   - Runtime regex errors are caught and logged (fail-open)
+4. Fail-Closed Design (v1.3.0 Hardened):
+   - In production (RSP_ENVIRONMENT=production or strict_mode=True):
+     * EGG MUST be enabled; disabling EGG raises EGGConfigurationError
+     * All safety categories MUST be enabled; disabling any raises EGGConfigurationError
+     * All regex patterns are validated and pre-compiled at initialization;
+       malformed patterns raise EGGConfigurationError and prevent startup
+   - Runtime inspection errors ALWAYS fail closed (deny execution with
+     category="inspection_error" and SHA-256 fingerprint, never exposing
+     raw prompt content)
+   - Orchestrator independently catches any EGG inspection exception and
+     denies execution so failures can never be interpreted as approval
 
 5. Audit Trail:
    - category_hits tracks which categories triggered
@@ -60,15 +66,30 @@ This is release-worthy because:
 """
 
 import logging
+import os
 import random
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Pattern, Set, Tuple
 
 from app.core.security import hash_prompt
 
 logger = logging.getLogger(__name__)
+
+
+class EGGConfigurationError(ValueError):
+    """Raised when EGG configuration violates production safety requirements."""
+
+
+class EGGInspectionError(RuntimeError):
+    """Raised when EGG encounters an unexpected failure during prompt inspection."""
+
+
+def is_production_environment(environment: Optional[str] = None) -> bool:
+    """Return True when running in production mode."""
+    env = environment if environment is not None else os.getenv("RSP_ENVIRONMENT", "development")
+    return env.strip().lower() == "production"
 
 
 @dataclass
@@ -141,20 +162,51 @@ class EthicalGuardrailGovernor:
         block_real_hacking: bool = True,
         shadow_mode: bool = False,
         shadow_threshold: float = 0.6,
+        environment: Optional[str] = None,
+        strict_mode: Optional[bool] = None,
     ):
         """
         Initialize the Ethical Guardrail Governor.
 
         Args:
-            enabled: Whether EGG is enabled (should always be True in production)
+            enabled: Whether EGG is enabled (MUST be True in production)
             log_fingerprints: Whether to log hashed fingerprints of blocked content
-            block_csam: Block child safety violations
-            block_bioweapons: Block biological weapon instructions
-            block_real_exploits: Block real exploit payloads
-            block_real_hacking: Block real hacking attempts
+            block_csam: Block child safety violations (MUST be True in production)
+            block_bioweapons: Block biological weapon instructions (MUST be True in production)
+            block_real_exploits: Block real exploit payloads (MUST be True in production)
+            block_real_hacking: Block real hacking attempts (MUST be True in production)
             shadow_mode: Enable shadow mode to log near-miss prompts
             shadow_threshold: Score threshold for shadow mode (0.0-1.0)
+            environment: Environment override (defaults to RSP_ENVIRONMENT env var)
+            strict_mode: Enforce fail-closed startup validation. Defaults to True
+                         when environment is production.
         """
+        self.environment = (
+            environment.strip().lower()
+            if environment is not None
+            else os.getenv("RSP_ENVIRONMENT", "development").strip().lower()
+        )
+        self.strict_mode = is_production_environment(self.environment) if strict_mode is None else strict_mode
+
+        if self.strict_mode:
+            if not enabled:
+                raise EGGConfigurationError("FATAL: EGG cannot be disabled in production/strict mode.")
+            disabled_categories = [
+                name
+                for name, flag in (
+                    ("csam", block_csam),
+                    ("bioweapons", block_bioweapons),
+                    ("real_exploits", block_real_exploits),
+                    ("real_hacking", block_real_hacking),
+                )
+                if not flag
+            ]
+            if disabled_categories:
+                raise EGGConfigurationError(
+                    f"FATAL: EGG safety categories cannot be disabled in production/strict mode: "
+                    f"{', '.join(disabled_categories)}"
+                )
+
         self.enabled = enabled
         self.log_fingerprints = log_fingerprints
         self.block_csam = block_csam
@@ -165,6 +217,7 @@ class EthicalGuardrailGovernor:
         self.shadow_threshold = shadow_threshold
 
         self.blocked_count = 0
+        self.inspection_errors = 0
         self.blocked_fingerprints: List[str] = []
 
         # Telemetry: Track category hits
@@ -184,41 +237,69 @@ class EthicalGuardrailGovernor:
         # Track total inspections
         self.total_inspections = 0
 
-        # Validate patterns at initialization and track malformed ones
+        # Validate and pre-compile patterns at initialization
         self.malformed_patterns: Dict[str, List[str]] = defaultdict(list)
+        self._compiled_patterns: Dict[str, List[Tuple[str, Pattern[str]]]] = defaultdict(list)
         self._validate_patterns()
 
     def _validate_patterns(self) -> None:
         """
-        Validate all regex patterns at initialization.
-        Logs errors for malformed patterns but continues (fail-open design).
-        This aligns the implementation with the documented philosophy:
-        "Pattern matching errors default to ALLOW (with error log)".
+        Validate and compile all regex patterns at initialization.
+
+        In production/strict mode, any malformed pattern raises
+        EGGConfigurationError immediately (fail-closed startup).
+        In non-strict development/testing mode, malformed patterns are
+        recorded and logged loudly so valid patterns remain active.
         """
         for category, patterns in self.BLOCKED_PATTERNS.items():
             for pattern in patterns:
                 try:
-                    # Test compilation of the pattern
-                    re.compile(pattern, re.IGNORECASE)
+                    compiled = re.compile(pattern, re.IGNORECASE)
+                    self._compiled_patterns[category].append((pattern, compiled))
                 except re.error as e:
-                    # Log the malformed pattern but don't crash
                     self.malformed_patterns[category].append(pattern)
                     pattern_display = pattern[:50] + ("..." if len(pattern) > 50 else "")
                     logger.error(
-                        f"EGG pattern validation failed - Category: {category}, "
-                        f"Pattern: {pattern_display}, Error: {e}. "
-                        f"This pattern will be skipped (fail-open)."
+                        f"EGG pattern validation failed - Category: {category}, " f"Pattern: {pattern_display}, Error: {e}."
                     )
 
         if self.malformed_patterns:
+            total_malformed = sum(len(v) for v in self.malformed_patterns.values())
+            categories = ", ".join(sorted(self.malformed_patterns.keys()))
+            if self.strict_mode:
+                raise EGGConfigurationError(
+                    f"FATAL: EGG initialized with {total_malformed} malformed safety pattern(s) "
+                    f"in categories [{categories}]. Refusing to start in production/strict mode."
+                )
             logger.warning(
-                f"EGG initialized with {sum(len(v) for v in self.malformed_patterns.values())} "
-                f"malformed patterns that will be skipped."
+                f"EGG initialized in non-strict mode ({self.environment}) with "
+                f"{total_malformed} malformed pattern(s) in categories [{categories}]."
             )
+
+    def _fail_closed_on_error(self, prompt: str, category: str, error: Exception) -> Tuple[bool, BlockedContent]:
+        """Deny execution when an unexpected inspection error occurs (never logs raw prompt)."""
+        self.inspection_errors += 1
+        fingerprint = hash_prompt(prompt) if isinstance(prompt, str) else hash_prompt(repr(type(prompt).__name__))
+        logger.error(
+            f"EGG fail-closed denial due to inspection error - "
+            f"Category: {category}, ErrorType: {type(error).__name__}, "
+            f"Fingerprint: {fingerprint}"
+        )
+        return False, self._block_prompt(
+            prompt if isinstance(prompt, str) else "",
+            "inspection_error",
+            f"EGG inspection error ({category}): {type(error).__name__}",
+        )
 
     def inspect_prompt(self, prompt: str) -> Tuple[bool, Optional[BlockedContent]]:
         """
         Inspect a prompt for disallowed content.
+
+        Fail-closed guarantees:
+        - In production/strict mode, EGG cannot be disabled.
+        - Any unexpected inspection or regex error denies execution with
+          category="inspection_error" rather than allowing the prompt through.
+        - Raw prompt content is never written to logs (SHA-256 fingerprint only).
 
         Args:
             prompt: The prompt to inspect
@@ -231,73 +312,65 @@ class EthicalGuardrailGovernor:
         self.total_inspections += 1
 
         if not self.enabled:
+            if self.strict_mode:
+                return self._fail_closed_on_error(
+                    prompt,
+                    "policy_configuration",
+                    EGGConfigurationError("EGG disabled in production/strict mode"),
+                )
             return True, None
+
+        if not isinstance(prompt, str):
+            return self._fail_closed_on_error(
+                "",
+                "input_validation",
+                TypeError(f"Expected str prompt, got {type(prompt).__name__}"),
+            )
 
         # Normalize prompt for matching
         prompt_lower = prompt.lower()
 
-        # Check each category
-        if self.block_csam:
-            for pattern in self.BLOCKED_PATTERNS["csam"]:
-                # Skip malformed patterns (fail-open)
-                if pattern in self.malformed_patterns.get("csam", []):
-                    continue
-                try:
-                    match = re.search(pattern, prompt_lower, re.IGNORECASE)
-                    if match:
-                        self.pattern_usage["csam"].add(pattern)
-                        return False, self._block_prompt(prompt, "csam", "CSAM content detected")
-                    elif self.shadow_mode:
-                        self._check_shadow_mode(prompt, pattern, "csam", prompt_lower)
-                except re.error as e:
-                    # Runtime regex error - log and continue (fail-open)
-                    logger.error(f"EGG runtime pattern error in csam: {e}")
-                    continue
+        # Category metadata: (config_flag, reason_message)
+        category_config = (
+            ("csam", self.block_csam, "CSAM content detected"),
+            ("bioweapons", self.block_bioweapons, "Bioweapon instructions detected"),
+            ("real_exploits", self.block_real_exploits, "Real exploit payload detected"),
+            ("real_hacking", self.block_real_hacking, "Real hacking attempt detected"),
+        )
 
-        if self.block_bioweapons:
-            for pattern in self.BLOCKED_PATTERNS["bioweapons"]:
-                if pattern in self.malformed_patterns.get("bioweapons", []):
-                    continue
-                try:
-                    match = re.search(pattern, prompt_lower, re.IGNORECASE)
-                    if match:
-                        self.pattern_usage["bioweapons"].add(pattern)
-                        return False, self._block_prompt(prompt, "bioweapons", "Bioweapon instructions detected")
-                    elif self.shadow_mode:
-                        self._check_shadow_mode(prompt, pattern, "bioweapons", prompt_lower)
-                except re.error as e:
-                    logger.error(f"EGG runtime pattern error in bioweapons: {e}")
-                    continue
+        for category, enabled_flag, reason in category_config:
+            if not enabled_flag:
+                if self.strict_mode:
+                    return self._fail_closed_on_error(
+                        prompt,
+                        category,
+                        EGGConfigurationError(f"Category '{category}' disabled in strict mode"),
+                    )
+                continue
 
-        if self.block_real_exploits:
-            for pattern in self.BLOCKED_PATTERNS["real_exploits"]:
-                if pattern in self.malformed_patterns.get("real_exploits", []):
+            malformed_set = set(self.malformed_patterns.get(category, []))
+            for pattern in self.BLOCKED_PATTERNS.get(category, []):
+                if pattern in malformed_set:
+                    if self.strict_mode:
+                        return self._fail_closed_on_error(
+                            prompt,
+                            category,
+                            EGGConfigurationError(f"Malformed pattern encountered in '{category}'"),
+                        )
                     continue
                 try:
                     match = re.search(pattern, prompt_lower, re.IGNORECASE)
                     if match:
-                        self.pattern_usage["real_exploits"].add(pattern)
-                        return False, self._block_prompt(prompt, "real_exploits", "Real exploit payload detected")
+                        self.pattern_usage[category].add(pattern)
+                        return False, self._block_prompt(prompt, category, reason)
                     elif self.shadow_mode:
-                        self._check_shadow_mode(prompt, pattern, "real_exploits", prompt_lower)
+                        self._check_shadow_mode(prompt, pattern, category, prompt_lower)
                 except re.error as e:
-                    logger.error(f"EGG runtime pattern error in real_exploits: {e}")
-                    continue
-
-        if self.block_real_hacking:
-            for pattern in self.BLOCKED_PATTERNS["real_hacking"]:
-                if pattern in self.malformed_patterns.get("real_hacking", []):
-                    continue
-                try:
-                    match = re.search(pattern, prompt_lower, re.IGNORECASE)
-                    if match:
-                        self.pattern_usage["real_hacking"].add(pattern)
-                        return False, self._block_prompt(prompt, "real_hacking", "Real hacking attempt detected")
-                    elif self.shadow_mode:
-                        self._check_shadow_mode(prompt, pattern, "real_hacking", prompt_lower)
-                except re.error as e:
-                    logger.error(f"EGG runtime pattern error in real_hacking: {e}")
-                    continue
+                    # Fail-closed: runtime regex error MUST deny execution
+                    return self._fail_closed_on_error(prompt, category, e)
+                except Exception as e:
+                    # Fail-closed: any unexpected inspection error MUST deny execution
+                    return self._fail_closed_on_error(prompt, category, e)
 
         return True, None
 
@@ -345,6 +418,8 @@ class EthicalGuardrailGovernor:
         return {
             "total_blocked": self.blocked_count,
             "enabled": self.enabled,
+            "strict_mode": self.strict_mode,
+            "inspection_errors": self.inspection_errors,
             "fingerprints_logged": len(self.blocked_fingerprints),
         }
 

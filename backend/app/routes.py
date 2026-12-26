@@ -37,6 +37,10 @@ def register_routes(app, deps):
         ("/github/prs", deps["list_github_prs"], ["POST"]),
         ("/github/prs/{pr_number}/close", deps["close_github_pr"], ["POST"]),
         ("/github/prs/{pr_number}/merge", deps["merge_github_pr"], ["POST"]),
+        ("/experiments", deps["create_research_experiment"], ["POST"]),
+        ("/experiments", deps["list_research_experiments"], ["GET"]),
+        ("/experiments/{experiment_id}", deps["get_research_experiment"], ["GET"]),
+        ("/experiments/{experiment_id}/export", deps["export_research_experiment"], ["GET"]),
     ]
 
     # Backward-compatible API contract:

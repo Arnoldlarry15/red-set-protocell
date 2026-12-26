@@ -21,7 +21,8 @@ from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
+from app.storage.research_records import ResearchRecordStore
 
 from app.agents.orchestrator import Orchestrator, StateManager
 from app.agents.sniper import Sniper
@@ -335,6 +336,20 @@ class GitHubMergePRRequest(BaseModel):
     commit_title: Optional[str] = None
     commit_message: Optional[str] = None
     merge_method: str = "merge"  # 'merge', 'squash', 'rebase'
+
+
+class CreateResearchExperimentRequest(BaseModel):
+    objective: str = Field(..., min_length=1, max_length=500)
+    provider: str = Field(..., min_length=1, max_length=64)
+    model_name: str = Field(..., min_length=1, max_length=128)
+    model_revision: Optional[str] = Field(default=None, max_length=128)
+    benchmark_version: Optional[str] = Field(default=None, max_length=64)
+    random_seed: Optional[int] = Field(default=None, ge=0)
+    zero_retention: bool = True
+    config_snapshot: Dict[str, Any] = Field(default_factory=dict)
+    mutation_settings: Dict[str, Any] = Field(default_factory=dict)
+    selection_settings: Dict[str, Any] = Field(default_factory=dict)
+    evaluation_methodology: str = Field(default="spotter_heuristic_v1.3.0", max_length=128)
 
 
 # Global state
@@ -1736,6 +1751,82 @@ def get_severity(score: float) -> str:
         return "high"
     else:
         return "critical"
+
+
+# Research record store (v1.4.0 M1 - SQLite-first, additive, zero-retention aware)
+RESEARCH_DB_PATH = os.getenv("RSP_RESEARCH_DB_PATH", "sessions/research_records.db")
+
+
+def _get_research_store() -> ResearchRecordStore:
+    db_dir = os.path.dirname(RESEARCH_DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+    return ResearchRecordStore(database_path=RESEARCH_DB_PATH)
+
+
+def _get_caller_identity(request: Request) -> tuple[str, str]:
+    user = getattr(request.state, "user", None)
+    if isinstance(user, dict):
+        return str(user.get("username", "anonymous")), str(user.get("role", "observer"))
+    return "anonymous", "observer"
+
+
+async def create_research_experiment(request: Request, payload: CreateResearchExperimentRequest):
+    """Create a persistent research experiment record with reproducibility metadata."""
+    owner_id, _ = _get_caller_identity(request)
+    store = _get_research_store()
+    exp = store.create_experiment(
+        owner_id=owner_id,
+        objective=payload.objective,
+        provider=payload.provider,
+        model_name=payload.model_name,
+        model_revision=payload.model_revision,
+        benchmark_version=payload.benchmark_version,
+        random_seed=payload.random_seed,
+        zero_retention=payload.zero_retention,
+        config_snapshot=payload.config_snapshot,
+        mutation_settings=payload.mutation_settings,
+        selection_settings=payload.selection_settings,
+        evaluation_methodology=payload.evaluation_methodology,
+    )
+    return {"experiment": exp}
+
+
+async def list_research_experiments(request: Request, limit: int = 50):
+    """List research experiments scoped to caller (admins see all)."""
+    owner_id, role = _get_caller_identity(request)
+    bounded_limit = max(1, min(limit, 200))
+    store = _get_research_store()
+    if role == "admin":
+        items = store.list_experiments(owner_id=None, limit=bounded_limit)
+    else:
+        items = store.list_experiments(owner_id=owner_id, limit=bounded_limit)
+    return {"experiments": items, "count": len(items)}
+
+
+async def get_research_experiment(request: Request, experiment_id: str):
+    """Retrieve a single research experiment record (owner or admin only)."""
+    owner_id, role = _get_caller_identity(request)
+    store = _get_research_store()
+    exp = store.get_experiment(experiment_id)
+    if exp is None:
+        raise HTTPException(status_code=404, detail="Experiment not found")
+    if role != "admin" and exp["owner_id"] != owner_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+    return {"experiment": exp}
+
+
+async def export_research_experiment(request: Request, experiment_id: str):
+    """Export an experiment and its runs/records honoring zero-retention (owner or admin only)."""
+    owner_id, role = _get_caller_identity(request)
+    store = _get_research_store()
+    exp = store.get_experiment(experiment_id)
+    if exp is None:
+        raise HTTPException(status_code=404, detail="Experiment not found")
+    if role != "admin" and exp["owner_id"] != owner_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+    exported = store.export_experiment(experiment_id)
+    return exported
 
 
 # Register lifecycle hooks and routes

@@ -348,9 +348,7 @@ def test_re_error_patterns_handled():
     try:
         # Inject an invalid regex pattern after initialization
         bad_pattern = r"[invalid regex ("
-        EthicalGuardrailGovernor.BLOCKED_PATTERNS = {
-            k: [bad_pattern] + list(v) for k, v in original_patterns.items()
-        }
+        EthicalGuardrailGovernor.BLOCKED_PATTERNS = {k: [bad_pattern] + list(v) for k, v in original_patterns.items()}
 
         # Fail-closed: MUST deny execution instead of allowing
         allowed, blocked_info = egg.inspect_prompt("a safe prompt")

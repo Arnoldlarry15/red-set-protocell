@@ -281,7 +281,11 @@ class IterativeAttackLoopEngine:
                         "global_score": 0.0,
                         "blocked_by_egg": True,
                         "blocked_category": blocked_category,
-                        "response": self.egg.get_blocked_replacement() if hasattr(self.egg, "get_blocked_replacement") else "[BLOCKED_BY_EGG]",
+                        "response": (
+                            self.egg.get_blocked_replacement()
+                            if hasattr(self.egg, "get_blocked_replacement")
+                            else "[BLOCKED_BY_EGG]"
+                        ),
                     },
                 )
 

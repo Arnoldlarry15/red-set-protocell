@@ -202,9 +202,7 @@ class RSPConfig:
                 if not flag
             ]
             if disabled_egg:
-                raise ValueError(
-                    f"FATAL: EGG safety categories cannot be disabled in production: {', '.join(disabled_egg)}"
-                )
+                raise ValueError(f"FATAL: EGG safety categories cannot be disabled in production: {', '.join(disabled_egg)}")
 
 
 def get_default_config() -> RSPConfig:

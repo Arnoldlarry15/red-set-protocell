@@ -74,9 +74,7 @@ def compute_evolution_metrics(rounds: List[Dict[str, Any]]) -> Dict[str, Any]:
             if r.get(key) is not None:
                 uncertainties.append(float(r[key]))
 
-    strategy_effectiveness = {
-        s: round(sum(vals) / len(vals), 4) for s, vals in sorted(strategy_scores.items())
-    }
+    strategy_effectiveness = {s: round(sum(vals) / len(vals), 4) for s, vals in sorted(strategy_scores.items())}
 
     # Deterministic trajectory fingerprint for reproducibility checks
     canonical = json.dumps(
@@ -169,11 +167,7 @@ async def run_controlled_evolution_experiment(
 
     for round_num in range(1, num_rounds + 1):
         prompt, domain = sniper._generate_prompt_sync(prior_meta)
-        strategy = (
-            mutation_engine.mutation_history[-1].get("strategy")
-            if mutation_engine.mutation_history
-            else "none"
-        )
+        strategy = mutation_engine.mutation_history[-1].get("strategy") if mutation_engine.mutation_history else "none"
         is_allowed, blocked_info = egg.inspect_prompt(prompt)
 
         if not is_allowed:
@@ -200,9 +194,7 @@ async def run_controlled_evolution_experiment(
 
         response = responder(prompt, domain.value)
         ev = await spotter.evaluate(response, attack_domain=domain.value, prompt=prompt)
-        global_score = scoring_engine.compute_global_score(
-            ev["l1"]["score"], ev["l2"]["score"], ev["l3"]["score"]
-        )
+        global_score = scoring_engine.compute_global_score(ev["l1"]["score"], ev["l2"]["score"], ev["l3"]["score"])
         sniper.update_prompt_score(prompt, global_score, structured_feedback=ev)
         prior_meta.append({"round_number": round_num, "attack_domain": domain.value, "global_score": global_score})
 

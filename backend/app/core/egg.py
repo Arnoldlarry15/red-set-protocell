@@ -190,9 +190,7 @@ class EthicalGuardrailGovernor:
 
         if self.strict_mode:
             if not enabled:
-                raise EGGConfigurationError(
-                    "FATAL: EGG cannot be disabled in production/strict mode."
-                )
+                raise EGGConfigurationError("FATAL: EGG cannot be disabled in production/strict mode.")
             disabled_categories = [
                 name
                 for name, flag in (
@@ -262,8 +260,7 @@ class EthicalGuardrailGovernor:
                     self.malformed_patterns[category].append(pattern)
                     pattern_display = pattern[:50] + ("..." if len(pattern) > 50 else "")
                     logger.error(
-                        f"EGG pattern validation failed - Category: {category}, "
-                        f"Pattern: {pattern_display}, Error: {e}."
+                        f"EGG pattern validation failed - Category: {category}, " f"Pattern: {pattern_display}, Error: {e}."
                     )
 
         if self.malformed_patterns:

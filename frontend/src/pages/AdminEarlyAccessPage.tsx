@@ -76,8 +76,43 @@ const AdminEarlyAccessPage: React.FC<AdminEarlyAccessPageProps> = ({ user }) => 
   }, [endDate, headers, page, role, search, startDate, status]);
 
   useEffect(() => {
-    fetchSignups();
-  }, [fetchSignups]);
+    let cancelled = false;
+    const load = async () => {
+      setLoading(true);
+      setError('');
+      try {
+        const response = await axios.get(`${API_BASE_URL}/admin/early-access-signups`, {
+          params: {
+            page,
+            page_size: PAGE_SIZE,
+            role: role || undefined,
+            status: status || undefined,
+            email_query: search || undefined,
+            start_date: startDate ? new Date(startDate).toISOString() : undefined,
+            end_date: endDate ? new Date(endDate).toISOString() : undefined,
+          },
+          headers,
+        });
+        if (!cancelled) {
+          setSignups(response.data.signups ?? []);
+          setTotal(response.data.count ?? 0);
+          setSelectedIds(new Set());
+        }
+      } catch {
+        if (!cancelled) {
+          setError('Unable to load early-access signups.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [endDate, headers, page, role, search, startDate, status]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 

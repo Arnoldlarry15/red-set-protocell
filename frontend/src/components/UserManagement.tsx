@@ -24,12 +24,6 @@ const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) => {
 
   const isAdmin = currentUser.role === 'admin';
 
-  useEffect(() => {
-    if (isAdmin) {
-      fetchUsers();
-    }
-  }, [isAdmin]);
-
   const fetchUsers = async () => {
     if (!API_BASE_URL) {
       setError('Backend API URL not configured');
@@ -56,6 +50,42 @@ const UserManagement: React.FC<UserManagementProps> = ({ currentUser }) => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let cancelled = false;
+    const load = async () => {
+      if (!API_BASE_URL) {
+        if (!cancelled) setError('Backend API URL not configured');
+        return;
+      }
+      try {
+        setLoading(true);
+        setError(null);
+        const response = await axios.get(`${API_BASE_URL}/auth/users`);
+        if (!cancelled) setUsers(response.data.users);
+      } catch (error) {
+        console.error('Error fetching users:', error);
+        if (!cancelled) {
+          if (axios.isAxiosError(error)) {
+            if (error.code === 'ERR_NETWORK') {
+              setError('Cannot connect to backend. Please check if the backend is running.');
+            } else {
+              setError(error.response?.data?.detail || 'Failed to load users');
+            }
+          } else {
+            setError('An unexpected error occurred');
+          }
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin]);
 
   const handleAddUser = async (e: React.FormEvent) => {
     e.preventDefault();

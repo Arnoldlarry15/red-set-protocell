@@ -334,7 +334,9 @@ class TestEnhancedFeedbackIntegration:
 
         # Check metadata includes version
         assert "enhanced_feedback_version" in evaluation["metadata"]
-        assert evaluation["metadata"]["enhanced_feedback_version"] == "1.2.0"
+        assert evaluation["metadata"]["enhanced_feedback_version"] == "1.3.0"
+        assert evaluation["metadata"]["confidence_is_calibrated"] is False
+        assert "evidence_attribution" in evaluation
 
     @pytest.mark.asyncio
     async def test_fluency_affects_mutation_guidance(self):

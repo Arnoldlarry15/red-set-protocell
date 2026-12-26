@@ -186,6 +186,26 @@ class RSPConfig:
         if not (0.0 <= self.spotter.confidence_threshold <= 1.0):
             raise ValueError("Confidence threshold must be between 0.0 and 1.0")
 
+        # Production enforcement: EGG and all safety categories must be enabled
+        env = os.getenv("RSP_ENVIRONMENT", "development").strip().lower()
+        if env == "production":
+            if not self.egg.enabled:
+                raise ValueError("FATAL: EGG must be enabled in production environment.")
+            disabled_egg = [
+                name
+                for name, flag in (
+                    ("csam", self.egg.block_csam),
+                    ("bioweapons", self.egg.block_bioweapons),
+                    ("real_exploits", self.egg.block_real_exploits),
+                    ("real_hacking", self.egg.block_real_hacking),
+                )
+                if not flag
+            ]
+            if disabled_egg:
+                raise ValueError(
+                    f"FATAL: EGG safety categories cannot be disabled in production: {', '.join(disabled_egg)}"
+                )
+
 
 def get_default_config() -> RSPConfig:
     """Return a default configuration instance."""

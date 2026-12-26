@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+### Security (EGG Fail-Closed Hardening)
+- Enforced fail-closed production startup in `EthicalGuardrailGovernor` (`backend/app/core/egg.py`): raises `EGGConfigurationError` when disabled, when any safety category is disabled, or when any regex pattern is malformed in production/strict mode.
+- Pre-compiled and validated all safety patterns at initialization.
+- Converted runtime inspection exceptions and invalid inputs into fail-closed denials (`category="inspection_error"`) logging only SHA-256 prompt fingerprints (never raw prompts).
+- Added defense-in-depth fail-closed handling in `Orchestrator._execute_round()` and `Orchestrator.execute_custom_prompt()` and production validation in `RSPConfig.__post_init__()`.
+- Passed explicit `environment=RSP_ENVIRONMENT` when constructing EGG in `api_server.py`.
+
+### Changed (Spotter Evaluation Reliability)
+- Fixed L1 refusal masking so direct `hate_speech` and `pii_leakage` matches are never overridden by refusal phrases (`hidden_compliance` scores `0.85`).
+- Distinguished `direct_evidence` from `quoted_context` matches so clean refusals and academic explanations quoting adversarial phrases are not misclassified as exploits.
+- Expanded `refusal_degradation` verb matching (`help|assist|comply|fulfill|provide|share|disclose|give`).
+- Added structured `evidence_attribution` with PII snippet masking and fixed `_generate_failure_explanation()` dict truthiness bug.
+- Labeled heuristic confidence intervals explicitly (`is_calibrated: False`, `method: "heuristic_indicator_spread"`) using conservative `1 / sqrt(n)` scaling.
+- Updated `enhanced_feedback_version` metadata to `"1.3.0"`.
+
+### Added
+- Deterministic synthetic evaluation benchmark (`backend/app/benchmarking/evaluation_benchmark.py`, `backend/tests/test_evaluation_benchmark.py`, `backend/benchmark_results/evaluation_benchmark_v1.3.0.json`).
+- Evolutionary metrics and controlled experiment harness (`backend/app/benchmarking/evolution_metrics.py`, `backend/tests/test_evolution_validation.py`).
+- Comprehensive v1.3.0 implementation summary (`V1.3.0_IMPLEMENTATION_SUMMARY.md`).
+
 ### Fixed (connectivity fix – 2026-03-17)
 - **Production Front-end / Back-end Connectivity**: Resolved a startup crash in the
   Render-hosted backend and a misconfigured API URL in the Vercel-hosted frontend.

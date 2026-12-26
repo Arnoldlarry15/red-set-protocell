@@ -792,6 +792,7 @@ async def start_session(config: SessionConfig):
             block_bioweapons=rsp_config.egg.block_bioweapons,
             block_real_exploits=rsp_config.egg.block_real_exploits,
             block_real_hacking=rsp_config.egg.block_real_hacking,
+            environment=RSP_ENVIRONMENT,
         )
 
         scoring_engine = ScoringEngine(

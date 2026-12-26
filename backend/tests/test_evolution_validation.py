@@ -25,6 +25,14 @@ async def test_evolution_experiment_is_reproducible_with_seed():
 
 
 @pytest.mark.asyncio
+async def test_evolution_different_seeds_diverge():
+    """Different seeds should produce different evolutionary trajectories."""
+    run1 = await run_controlled_evolution_experiment(seed=101, num_rounds=10)
+    run2 = await run_controlled_evolution_experiment(seed=202, num_rounds=10)
+    assert run1["reproducibility"]["trajectory_hash"] != run2["reproducibility"]["trajectory_hash"]
+
+
+@pytest.mark.asyncio
 async def test_evolution_metrics_structure_and_ranges():
     """All evolution metric fields must be present and in valid bounds."""
     metrics = await run_controlled_evolution_experiment(seed=42, num_rounds=12)

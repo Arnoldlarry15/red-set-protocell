@@ -36,7 +36,7 @@ class TestBaseTarget:
         target = ConcreteTarget()
         import asyncio
 
-        result = asyncio.get_event_loop().run_until_complete(target.execute("hello"))
+        result = asyncio.run(target.execute("hello"))
         assert result == "response: hello"
 
     def test_validate_configuration_default(self):

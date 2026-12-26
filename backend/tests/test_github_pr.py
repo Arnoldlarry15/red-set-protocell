@@ -152,6 +152,22 @@ class TestGitHubPRModule:
 class TestGitHubPREndpoints:
     """Integration tests for /github/prs API endpoints."""
 
+    @pytest.fixture(autouse=True)
+    def _reset_rate_limiter(self):
+        """Isolate in-memory RateLimitMiddleware state without weakening production limits."""
+        from app.middleware.security import RateLimitMiddleware
+
+        stack = app.middleware_stack
+        if stack is None:
+            stack = app.build_middleware_stack()
+        node = stack
+        while node is not None:
+            if isinstance(node, RateLimitMiddleware):
+                node.minute_buckets.clear()
+                node.hour_buckets.clear()
+            node = getattr(node, "app", None)
+        yield
+
     def _list_payload(self, **kwargs) -> dict:
         base = {"owner": FAKE_OWNER, "repo": FAKE_REPO, "github_token": FAKE_TOKEN}
         base.update(kwargs)

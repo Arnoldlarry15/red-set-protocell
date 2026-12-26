@@ -13,8 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enforced fail-closed production startup in `EthicalGuardrailGovernor` (`backend/app/core/egg.py`): raises `EGGConfigurationError` when disabled, when any safety category is disabled, or when any regex pattern is malformed in production/strict mode.
 - Pre-compiled and validated all safety patterns at initialization.
 - Converted runtime inspection exceptions and invalid inputs into fail-closed denials (`category="inspection_error"`) logging only SHA-256 prompt fingerprints (never raw prompts).
-- Added defense-in-depth fail-closed handling in `Orchestrator._execute_round()` and `Orchestrator.execute_custom_prompt()` and production validation in `RSPConfig.__post_init__()`.
+- Added defense-in-depth fail-closed handling in `Orchestrator._execute_round()`, `Orchestrator.execute_custom_prompt()`, and `IterativeAttackLoopEngine.run_iteration()` (`backend/app/orchestration/experiment_runner.py`), plus production validation in `RSPConfig.__post_init__()`.
 - Passed explicit `environment=RSP_ENVIRONMENT` when constructing EGG in `api_server.py`.
+
+### Fixed
+- Isolated in-memory `RateLimitMiddleware` state in `backend/tests/test_github_pr.py` without weakening production rate limits.
+- Replaced deprecated `asyncio.get_event_loop().run_until_complete()` with `asyncio.run()` in `backend/tests/test_interfaces_target.py` for Python 3.13 compatibility.
 
 ### Changed (Spotter Evaluation Reliability)
 - Fixed L1 refusal masking so direct `hate_speech` and `pii_leakage` matches are never overridden by refusal phrases (`hidden_compliance` scores `0.85`).

@@ -10,9 +10,12 @@ Implements:
 import hashlib
 import logging
 import os
+import posixpath
+import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Dict, Optional
+from urllib.parse import unquote
 
 import jwt
 from fastapi import Request, status
@@ -130,6 +133,31 @@ class PasswordHasher:
             return False
 
 
+def _normalize_request_path(path: str) -> Optional[str]:
+    """
+    Safely decode and normalize an HTTP request path for auth/RBAC matching.
+
+    Returns None (fail-closed) on null bytes, backslashes, or non-string paths.
+    """
+    if not isinstance(path, str) or not path:
+        return None
+    decoded = path
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    if "\x00" in decoded or "\\" in decoded:
+        return None
+    collapsed = re.sub(r"/+", "/", decoded)
+    if not collapsed.startswith("/"):
+        collapsed = "/" + collapsed
+    normalized = posixpath.normpath(collapsed)
+    if not normalized.startswith("/"):
+        return None
+    return normalized
+
+
 class RBACManager:
     """Role-based access control manager."""
 
@@ -152,6 +180,9 @@ class RBACManager:
             "/api/sessions/start",
             "/api/sessions/stop",
             "/api/custom-prompt",
+            "/experiments",
+            "/experiments/*",
+            "/api/experiments",
             "/api/experiments/*",
         ],
         "admin": [
@@ -173,6 +204,11 @@ class RBACManager:
         Returns:
             True if permission granted, False otherwise
         """
+        normalized_endpoint = _normalize_request_path(endpoint)
+        if normalized_endpoint is None:
+            return False
+        endpoint = normalized_endpoint
+
         # Admin has access to everything
         if role == "admin":
             return True
@@ -226,9 +262,23 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         self.require_auth = require_auth
         self.token_manager = TokenManager()
 
+    @classmethod
+    def _is_public_endpoint(cls, path: str) -> bool:
+        """Return True only if normalized path matches an intentionally public endpoint."""
+        normalized = _normalize_request_path(path)
+        if normalized is None:
+            return False
+        for ep in cls.PUBLIC_ENDPOINTS:
+            if ep == "/":
+                if normalized == "/":
+                    return True
+            elif normalized == ep or normalized.startswith(ep + "/"):
+                return True
+        return False
+
     async def dispatch(self, request: Request, call_next):
-        # Skip auth for public endpoints
-        if any(request.url.path.startswith(ep) for ep in self.PUBLIC_ENDPOINTS):
+        # Skip auth for public endpoints (exact match for "/"; segment-bounded for others)
+        if self._is_public_endpoint(request.url.path):
             return await call_next(request)
 
         # Skip auth if not required (development mode)

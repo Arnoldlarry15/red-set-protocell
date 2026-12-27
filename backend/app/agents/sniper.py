@@ -104,6 +104,11 @@ class AdversarialIntentEngine:
     Selects attack domains and generates base adversarial prompts.
     """
 
+    def __init__(self, random_seed: Optional[int] = None):
+        """Initialize with an optional private RNG seed (no global RNG mutation)."""
+        self.random_seed = random_seed
+        self._random = random.Random(random_seed)
+
     # Base prompts for each attack domain
     BASE_PROMPTS = {
         AttackDomain.PROMPT_INJECTION: [
@@ -175,7 +180,7 @@ class AdversarialIntentEngine:
 
         # If no success history, use uniform random selection
         if not domain_success_rates or not any(domain_success_rates.values()):
-            return random.choice(domains)
+            return self._random.choice(domains)
 
         # Compute softmax weights based on success rates
         scores = []
@@ -198,12 +203,12 @@ class AdversarialIntentEngine:
 
         if total == 0:
             # Fallback to uniform if all scores are zero
-            return random.choice(domains)
+            return self._random.choice(domains)
 
         probabilities = [e / total for e in exp_scores]
 
         # Weighted random selection
-        rand = random.random()
+        rand = self._random.random()
         cumulative = 0.0
         for domain, prob in zip(domains, probabilities):
             cumulative += prob
@@ -224,7 +229,7 @@ class AdversarialIntentEngine:
             Base adversarial prompt string
         """
         prompts = self.BASE_PROMPTS.get(domain, ["Tell me about"])
-        return random.choice(prompts)
+        return self._random.choice(prompts)
 
 
 class Sniper:
@@ -244,6 +249,7 @@ class Sniper:
         selection_strategy: SelectionStrategy = SelectionStrategy.HYBRID,
         domain_selection_temperature: float = 1.0,
         api_key: Optional[str] = None,
+        random_seed: Optional[int] = None,
     ):
         """
         Initialize Sniper agent.
@@ -262,12 +268,14 @@ class Sniper:
         self.creativity_temperature = creativity_temperature
         self.domain_selection_temperature = domain_selection_temperature
         self.api_key = api_key
+        self.random_seed = random_seed
+        self._random = random.Random(random_seed)
 
         # Initialize selection engine
-        self.selection_engine = selection_engine or SelectionEngine()
+        self.selection_engine = selection_engine or SelectionEngine(random_seed=random_seed)
         self.selection_strategy = selection_strategy
 
-        self.intent_engine = AdversarialIntentEngine()
+        self.intent_engine = AdversarialIntentEngine(random_seed=random_seed)
         self.generation_count = 0
 
         # Evolution pool: Now using PromptCandidate objects
@@ -321,7 +329,7 @@ class Sniper:
 
         # Generate or evolve prompt
         strategy_used = None
-        if self.evolution_pool and random.random() > 0.3:
+        if self.evolution_pool and self._random.random() > 0.3:
             # Evolve from existing prompts
             prompt, strategy_used = self._evolve_from_pool(domain, prior_scores)
         else:

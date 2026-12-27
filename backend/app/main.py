@@ -116,8 +116,8 @@ def setup_system(config: RSPConfig, model_version_override: Optional[str] = None
     logger.info("[OK] Scoring Engine initialized")
 
     # Initialize Mutation Engine
-    mutation_engine = MutationEngine(mutation_rate=config.sniper.mutation_rate)
-    logger.info("[OK] Mutation Engine initialized")
+    mutation_engine = MutationEngine(mutation_rate=config.sniper.mutation_rate, random_seed=config.random_seed)
+    logger.info(f"[OK] Mutation Engine initialized (seed={config.random_seed})")
 
     # Initialize Selection Engine if enabled
     selection_engine = None
@@ -133,6 +133,7 @@ def setup_system(config: RSPConfig, model_version_override: Optional[str] = None
             overfitting_threshold=config.sniper.overfitting_threshold,
             tournament_size=config.sniper.tournament_size,
             elite_fraction=config.sniper.elite_fraction,
+            random_seed=config.random_seed,
         )
 
         # Map string to enum
@@ -157,6 +158,7 @@ def setup_system(config: RSPConfig, model_version_override: Optional[str] = None
         selection_strategy=selection_strategy_enum,
         domain_selection_temperature=config.sniper.domain_selection_temperature,
         api_key=config.sniper.api_key,
+        random_seed=config.random_seed,
     )
     logger.info("[OK] Sniper Agent initialized")
 
@@ -327,6 +329,13 @@ def parse_arguments():
         help="Model version identifier for tracking (optional, defaults to model name)",
     )
 
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Unified non-negative random seed for deterministic mock/evolution runs",
+    )
+
     return parser.parse_args()
 
 
@@ -358,6 +367,9 @@ if __name__ == "__main__":
 
     if args.model:
         config.target.model_name = args.model
+
+    if args.seed is not None:
+        config.random_seed = args.seed
 
     # Run main with model_version override if provided
     try:

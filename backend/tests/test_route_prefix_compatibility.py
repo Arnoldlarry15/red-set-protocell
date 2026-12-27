@@ -45,6 +45,10 @@ def _minimal_deps():
         "list_github_prs": _json_response({"pull_requests": [], "count": 0}),
         "close_github_pr": _json_response({}),
         "merge_github_pr": _json_response({}),
+        "create_research_experiment": _json_response({}),
+        "list_research_experiments": _json_response({"experiments": [], "count": 0}),
+        "get_research_experiment": _json_response({}),
+        "export_research_experiment": _json_response({}),
         "websocket_endpoint": lambda websocket: None,
     }
 

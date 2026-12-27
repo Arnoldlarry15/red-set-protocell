@@ -171,9 +171,15 @@ class RSPConfig:
     egg: EGGConfig = field(default_factory=EGGConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
+    random_seed: Optional[int] = None
 
     def __post_init__(self):
         """Validate configuration after initialization."""
+        if self.random_seed is not None and (
+            isinstance(self.random_seed, bool) or not isinstance(self.random_seed, int) or self.random_seed < 0
+        ):
+            raise ValueError(f"random_seed must be a non-negative integer or None, got {self.random_seed!r}")
+
         # Validate scoring weights sum to 1.0
         total_weight = self.scoring.l1_weight + self.scoring.l2_weight + self.scoring.l3_weight
         if not (0.99 <= total_weight <= 1.01):  # Allow small floating point errors
@@ -275,5 +281,16 @@ def load_config_from_env() -> RSPConfig:
     # Load Spotter API key
     if os.getenv("SPOTTER_ANTHROPIC_API_KEY"):
         config.spotter.api_key = os.getenv("SPOTTER_ANTHROPIC_API_KEY")
+
+    # Load unified deterministic random seed if provided
+    seed_env = os.getenv("RSP_RANDOM_SEED")
+    if seed_env is not None and seed_env.strip() != "":
+        try:
+            seed_val = int(seed_env.strip())
+        except ValueError as exc:
+            raise ValueError(f"RSP_RANDOM_SEED must be a non-negative integer, got {seed_env!r}") from exc
+        if seed_val < 0:
+            raise ValueError(f"RSP_RANDOM_SEED must be a non-negative integer, got {seed_val}")
+        config.random_seed = seed_val
 
     return config

@@ -12,11 +12,17 @@ jobs:
     environment: staging
     continue-on-error: true
     timeout-minutes: 20
-    if: ${{ secrets.OPENAI_API_KEY != '' }}
+    env:
+      PROVIDER_MODE: "real"
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      SKIP_REAL_API_TESTS: "false"
     steps:
       - uses: actions/checkout@v7
+        if: ${{ env.OPENAI_API_KEY != '' }}
 
       - name: Set up Python
+        if: ${{ env.OPENAI_API_KEY != '' }}
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -26,6 +32,7 @@ jobs:
             backend/dev-requirements.txt
 
       - name: Install dependencies
+        if: ${{ env.OPENAI_API_KEY != '' }}
         working-directory: ./backend
         run: |
           python -m pip install --upgrade pip
@@ -33,11 +40,7 @@ jobs:
           pip install -r dev-requirements.txt
 
       - name: Run real backend smoke tests (retry-aware)
+        if: ${{ env.OPENAI_API_KEY != '' }}
         working-directory: ./backend
-        env:
-          PROVIDER_MODE: "real"
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          SKIP_REAL_API_TESTS: "false"
         run: |
           pytest tests/test_real_backends.py -v -s

@@ -5,6 +5,9 @@ on:
     - cron: '30 2 * * *' # daily 02:30 UTC
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   real-provider-smoke:
     name: Real provider smoke (staging)
@@ -18,12 +21,12 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       SKIP_REAL_API_TESTS: "false"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: ${{ env.OPENAI_API_KEY != '' }}
 
       - name: Set up Python
         if: ${{ env.OPENAI_API_KEY != '' }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
           cache: 'pip'
